@@ -1245,17 +1245,21 @@ class MCPL_Analyzer_2D(Hist2D):
             if len(pb.ekin) == 0:
                 continue
             
-            # Get x values
+            # Get x values (converted to the demanded unit, like the 1D
+            # analyzer - without this the fill lands outside the bins
+            # whenever the demanded unit differs from the file's native one)
             if self.x_para.is_calculated():
                 x_values = self._get_values_for_block(pb, self.x_para, self.x_incident_params)
             else:
                 x_values = getattr(pb, self.x_para.value)
-            
-            # Get y values
+            x_values = self.x_unit_converter(x_values)
+
+            # Get y values (same unit conversion)
             if self.y_para.is_calculated():
                 y_values = self._get_values_for_block(pb, self.y_para, self.y_incident_params)
             else:
                 y_values = getattr(pb, self.y_para.value)
+            y_values = self.y_unit_converter(y_values)
             
             # Fill histogram with valid pairs
             if len(x_values) > 0 and len(y_values) > 0 and len(x_values) == len(y_values):
