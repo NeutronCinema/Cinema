@@ -135,7 +135,9 @@ class Launcher():
         ensureDisplayUsable() # no-op unless DISPLAY is set but unreachable
         if not self.worldExist:
             raise RuntimeError('World is not set')
-        v = Visualiser([], printWorld=False, mergeMesh=mergeMesh, byMat=byMat, addLegend=addLegend, geoClip=geoClip, **kwargs)
+        # printWorld would clash if it also rode **kwargs in (the service's
+        # show()-knob forwarding does exactly that); pop honors the caller's
+        v = Visualiser([], printWorld=kwargs.pop("printWorld", False), mergeMesh=mergeMesh, byMat=byMat, addLegend=addLegend, geoClip=geoClip, **kwargs)
         v.plotter.set_scale(xscale, yscale, zscale )
         v.plotter.add_axes_at_origin(labels_off=True)
         v.set_plotter_style()
