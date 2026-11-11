@@ -27,7 +27,12 @@ if os.getenv('CINEMAPATH') is None:
     os.environ["CINEMAPATH"] = cwdir = os.path.dirname(__file__)
     sys.path.append(os.getcwd())
     sys.path.append(os.path.dirname(__file__))
-    os.environ["NCRYSTAL_DATA_PATH"] = os.path.join(cwdir, 'ncmat')
+    # prepend, never clobber: a deployment-provided NCRYSTAL_DATA_PATH (e.g.
+    # the job service's /data/materials for generated samples) must survive;
+    # the bundled ncmat dir stays first so same-name resolution is unchanged
+    _dp = os.getenv('NCRYSTAL_DATA_PATH')
+    _defdir = os.path.join(cwdir, 'ncmat')
+    os.environ["NCRYSTAL_DATA_PATH"] = _defdir if not _dp else _defdir + ':' + _dp
 
 from importlib import import_module
 
