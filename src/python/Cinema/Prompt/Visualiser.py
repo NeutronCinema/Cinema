@@ -346,28 +346,38 @@ class Visualiser():
             point_cloud.add_field_data(['a neutron trajectory'], 'mesh_info')
         self._trj.append(line)
 
-    def pushTrj(self):
-        """Flush the trajectories accumulated since the last call into one
-        replaceable actor pair (streaming display).
-
-        The pending batch is combined into single meshes added under fixed
-        actor names, so each call swaps the previous batch in place: with the
-        web server in animate mode the browser receives a small scene delta
-        per flush instead of an ever-growing scene.  Not registered in
+    def showTrjBatch(self, trj, hits):
+        """Put one trajectory batch on screen as the replaceable actor pair
+        (fixed names: each call swaps the previous batch in place, so with the
+        web server in animate mode the browser gets a small scene delta per
+        flush).  `trj`/`hits` are the combined PolyData of a batch - what
+        pushTrj() returns, so a replay loop can re-show archived batches
+        without touching the pending MultiBlocks.  Not registered in
         _mesh_actor_pair (desktop picking): the pair would grow one stale
         entry per flush.
         """
-        if self._trj.keys() != []:
-            mesh = self._trj.combine()
-            self.plotter.add_mesh(mesh, color='blue', opacity=0.4,
+        if trj is not None:
+            self.plotter.add_mesh(trj, color='blue', opacity=0.4,
                                   line_width=2, name='cinema_trj_stream')
+        if hits is not None and hits.points.size > 0:
+            self.plotter.add_mesh(hits, color='red', opacity=0.3,
+                                  point_size=6, name='cinema_trj_stream_hits')
+
+    def pushTrj(self):
+        """Flush the trajectories accumulated since the last call into one
+        replaceable actor pair (streaming display) and return that pair as
+        ``(trj, hits)`` combined PolyData (either may be None) - archive the
+        return value to replay the batch later via showTrjBatch().
+        """
+        trj = hits = None
+        if self._trj.keys() != []:
+            trj = self._trj.combine()
             self._trj = pv.MultiBlock()
         if self._redpoints.keys() != []:
-            crp = self._redpoints.combine()
-            if crp.points.size > 0:
-                self.plotter.add_mesh(crp, color='red', opacity=0.3,
-                                      point_size=6, name='cinema_trj_stream_hits')
+            hits = self._redpoints.combine()
             self._redpoints = pv.MultiBlock()
+        self.showTrjBatch(trj, hits)
+        return trj, hits
 
     def loadMesh(self, nSegments=30, doDumpMesh=False, combineMesh=False, byMat=False, geoClip=False):
         if geoClip:

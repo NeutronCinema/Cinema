@@ -140,10 +140,14 @@ class Launcher():
         # show()-knob forwarding does exactly that); pop honors the caller's.
         # Same for the live-streaming knobs: flush trajectories in batches
         # of stream_batch into one replaceable actor instead of accumulating
-        # everything - Visualiser.__init__ has no catch-all, so they must be
-        # popped before it sees **kwargs
+        # everything, at stream_fps refreshes per second; stream_ctl names a
+        # control file whose `stream_fps=<v>` line retunes the rate live.
+        # Visualiser.__init__ has no catch-all, so they must be popped before
+        # it sees **kwargs
         stream_batch = kwargs.pop("stream_batch", 0)
         stream_delay = kwargs.pop("stream_delay", None)
+        stream_fps = kwargs.pop("stream_fps", None)
+        stream_ctl = kwargs.pop("stream_ctl", None)
         v = Visualiser([], printWorld=kwargs.pop("printWorld", False), mergeMesh=mergeMesh, byMat=byMat, addLegend=addLegend, geoClip=geoClip, **kwargs)
         v.plotter.set_scale(xscale, yscale, zscale )
         v.plotter.add_axes_at_origin(labels_off=True)
@@ -152,7 +156,8 @@ class Launcher():
         if particles is None:
             v.show()
         elif stream_batch:
-            self._showWorldStreaming(v, gun, particles, stream_batch, stream_delay)
+            self._showWorldStreaming(v, gun, particles, stream_batch,
+                                     stream_fps, stream_ctl, stream_delay)
         else:
             if hasattr(gun, 'items'):
                 self.setGun(gun.cfg)
@@ -180,19 +185,45 @@ class Launcher():
             #     pass
             v.show()
 
-    def _showWorldStreaming(self, v, gun, particles, batch, stream_delay=None):
+    def _showWorldStreaming(self, v, gun, particles, batch, stream_fps=None,
+                            stream_ctl=None, stream_delay=None):
         """Live-streaming display: serve the geometry once, then flush
         trajectory batches into one replaceable actor without rebuilding the
         instrument (each flush reaches connected browsers as a small scene
         delta).
 
-        This is a LIVE view, not a run of `particles` events: batches keep
-        flushing while anybody is watching - neutronNum does not stop it (a
-        viewer that connects after the first seconds still sees motion). The
-        loop ends when the viewer has stayed gone past the idle timeout, the
-        same rule that ends the non-streaming show().
+        Two phases. Compute: simulate `particles` events in batches of
+        `batch`, showing each batch as it is produced and archiving it. Then
+        replay: cycle through the archived batches forever at `stream_fps`
+        flushes per second - no further simulation, no model rebuild, so the
+        viewer stays alive as long as anybody watches (the viewer idle
+        timeout ends it, as with the classic show()). `stream_ctl` optionally
+        names a control file polled before every flush: a
+        `stream_fps=<value>` line retunes the replay rate live.
         """
         from .Visualiser import launch_web_service, stop_web_service
+
+        def read_fps(current):
+            if not stream_ctl:
+                return current
+            try:
+                with open(stream_ctl, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("stream_fps="):
+                            return max(0.1, min(60.0, float(line.split("=", 1)[1])))
+            except (OSError, ValueError):
+                pass    # gone or half-written: keep the current rate
+            return current
+
+        def shrink(mesh):
+            # archived batches are display-only: float32 halves the pool
+            # memory (1e6 trajectories stay under ~1 GB)
+            try:
+                mesh.points = mesh.points.astype(np.float32)
+            except Exception:
+                pass
+            return mesh
+
         # _trj starts empty: geometry + legend + style, no trajectories yet
         v._plot_geo_and_trj()
         server = launch_web_service(v.plotter, mode=v._web_mode, port=v._web_port,
@@ -202,24 +233,51 @@ class Launcher():
                                     animation_delay=0.1 if stream_delay is None
                                     else float(stream_delay))
         try:
+            fps = 10.0 if stream_fps is None else float(stream_fps)
             cfg_gun = hasattr(gun, 'items') or isinstance(gun, str)
             if cfg_gun:
                 self.setGun(gun.cfg if hasattr(gun, 'items') else gun)
+            archive = []
             shown = 0
-            while server.running:
+            # phase 1 - compute: each batch is simulated once, shown live and
+            # archived for the replay loop
+            while shown < particles and server.running:
                 t0 = time.monotonic()
-                for _ in range(batch):
+                fps = read_fps(fps)
+                for _ in range(min(batch, particles - shown)):
                     if cfg_gun:
                         self.go(1, recordTrj=True, timer=False, save2Disk=False)
                     else:
                         gun.generate()
                         self.simOneEvent(recordTrj=True)
                     v.addTrj(self.getTrajectory())
-                v.pushTrj()
+                trj, hits = v.pushTrj()
+                if trj is not None:
+                    archive.append((shrink(trj), shrink(hits) if hits is not None
+                                    else None))
                 shown += batch
-                print(f'stream: {shown} trajectories '
+                rest = 1.0 / fps - (time.monotonic() - t0)
+                if rest > 0:
+                    time.sleep(rest)
+                print(f'stream: {shown}/{particles} trajectories '
                       f'({time.monotonic() - t0:.2f}s per batch of {batch})',
                       flush=True)
+            # phase 2 - replay: cycle the archived pool forever (the model is
+            # never rebuilt; the idle timeout ends it when nobody watches)
+            laps = 0
+            while server.running and archive:
+                laps += 1
+                for i, (trj, hits) in enumerate(archive):
+                    if not server.running:
+                        break
+                    t0 = time.monotonic()
+                    fps = read_fps(fps)
+                    v.showTrjBatch(trj, hits)
+                    rest = 1.0 / fps - (time.monotonic() - t0)
+                    if rest > 0:
+                        time.sleep(rest)
+                print(f'stream: replay pool of {len(archive)} batches x {batch} '
+                      f'trajectories, lap {laps} (rate {fps:.1f}/s)', flush=True)
         finally:
             try:
                 stop_web_service(server)
