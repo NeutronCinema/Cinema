@@ -23,6 +23,7 @@
 import os
 import socket
 import sys
+import time
 import warnings
 
 __all__ = ['Launcher']
@@ -136,7 +137,13 @@ class Launcher():
         if not self.worldExist:
             raise RuntimeError('World is not set')
         # printWorld would clash if it also rode **kwargs in (the service's
-        # show()-knob forwarding does exactly that); pop honors the caller's
+        # show()-knob forwarding does exactly that); pop honors the caller's.
+        # Same for the live-streaming knobs: flush trajectories in batches
+        # of stream_batch into one replaceable actor instead of accumulating
+        # everything - Visualiser.__init__ has no catch-all, so they must be
+        # popped before it sees **kwargs
+        stream_batch = kwargs.pop("stream_batch", 0)
+        stream_delay = kwargs.pop("stream_delay", None)
         v = Visualiser([], printWorld=kwargs.pop("printWorld", False), mergeMesh=mergeMesh, byMat=byMat, addLegend=addLegend, geoClip=geoClip, **kwargs)
         v.plotter.set_scale(xscale, yscale, zscale )
         v.plotter.add_axes_at_origin(labels_off=True)
@@ -144,6 +151,8 @@ class Launcher():
 
         if particles is None:
             v.show()
+        elif stream_batch:
+            self._showWorldStreaming(v, gun, particles, stream_batch, stream_delay)
         else:
             if hasattr(gun, 'items'):
                 self.setGun(gun.cfg)
@@ -160,7 +169,7 @@ class Launcher():
             else:
                 for i in range(particles):
                     gun.generate()
-                    self.simOneEvent(recordTrj=True)                    
+                    self.simOneEvent(recordTrj=True)
                     trj = self.getTrajectory()
                     v.addTrj(trj)
             # try:
@@ -170,6 +179,55 @@ class Launcher():
             #     # print("skip ValueError in File '/Prompt/scripts/prompt', in <module>, v.addLine(trj)")
             #     pass
             v.show()
+
+    def _showWorldStreaming(self, v, gun, particles, batch, stream_delay=None):
+        """Live-streaming display: serve the geometry once, then flush
+        trajectory batches into one replaceable actor without rebuilding the
+        instrument (each flush reaches connected browsers as a small scene
+        delta).
+
+        The serve ends early if the viewer stays gone for the idle timeout;
+        after the last batch the final scene keeps serving until then, like
+        the non-streaming show().
+        """
+        from .Visualiser import launch_web_service, stop_web_service
+        # _trj starts empty: geometry + legend + style, no trajectories yet
+        v._plot_geo_and_trj()
+        server = launch_web_service(v.plotter, mode=v._web_mode, port=v._web_port,
+                                    host=v._web_host, open_browser=False,
+                                    block=False, timeout=v._web_timeout,
+                                    animate=True,
+                                    animation_delay=0.1 if stream_delay is None
+                                    else float(stream_delay))
+        try:
+            cfg_gun = hasattr(gun, 'items') or isinstance(gun, str)
+            if cfg_gun:
+                self.setGun(gun.cfg if hasattr(gun, 'items') else gun)
+            shown = 0
+            while shown < particles and server.running:
+                t0 = time.monotonic()
+                n = min(batch, particles - shown)
+                for _ in range(n):
+                    if cfg_gun:
+                        self.go(1, recordTrj=True, timer=False, save2Disk=False)
+                    else:
+                        gun.generate()
+                        self.simOneEvent(recordTrj=True)
+                    v.addTrj(self.getTrajectory())
+                v.pushTrj()
+                shown += n
+                print(f'stream: {shown}/{particles} trajectories '
+                      f'({time.monotonic() - t0:.2f}s per batch of {n})',
+                      flush=True)
+            # batches done: keep serving the last scene until the viewer
+            # leaves (the idle timeout reaps the server by itself)
+            while server.running:
+                time.sleep(0.5)
+        finally:
+            try:
+                stop_web_service(server)
+            except Exception:
+                pass    # already reaped by its idle timeout
 
     def setGun(self, cfg):
         raiseOnBridgeError(_pt_Launcher_setGun(self.cobj, cfg.encode('utf-8')))
