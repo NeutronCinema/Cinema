@@ -264,10 +264,8 @@ class Launcher():
                       flush=True)
             # phase 2 - replay: cycle the archived pool forever (the model is
             # never rebuilt; the idle timeout ends it when nobody watches).
-            # Each flush deep-copies the archived batch: the trame serializer
-            # caches by object identity, so re-showing the SAME PolyData is
-            # diffed as "unchanged" and the browser never repainted - a fresh
-            # object per flush rides the proven replace-by-name delta path.
+            # showTrjBatch copies each batch's data into the live streaming
+            # datasets, so the archived pool is handed over as-is.
             laps = 0
             while server.running and archive:
                 laps += 1
@@ -276,8 +274,7 @@ class Launcher():
                         break
                     t0 = time.monotonic()
                     fps = read_fps(fps)
-                    v.showTrjBatch(trj.copy(),
-                                  hits.copy() if hits is not None else None)
+                    v.showTrjBatch(trj, hits)
                     rest = 1.0 / fps - (time.monotonic() - t0)
                     if rest > 0:
                         time.sleep(rest)
