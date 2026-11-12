@@ -186,9 +186,11 @@ class Launcher():
         instrument (each flush reaches connected browsers as a small scene
         delta).
 
-        The serve ends early if the viewer stays gone for the idle timeout;
-        after the last batch the final scene keeps serving until then, like
-        the non-streaming show().
+        This is a LIVE view, not a run of `particles` events: batches keep
+        flushing while anybody is watching - neutronNum does not stop it (a
+        viewer that connects after the first seconds still sees motion). The
+        loop ends when the viewer has stayed gone past the idle timeout, the
+        same rule that ends the non-streaming show().
         """
         from .Visualiser import launch_web_service, stop_web_service
         # _trj starts empty: geometry + legend + style, no trajectories yet
@@ -204,10 +206,9 @@ class Launcher():
             if cfg_gun:
                 self.setGun(gun.cfg if hasattr(gun, 'items') else gun)
             shown = 0
-            while shown < particles and server.running:
+            while server.running:
                 t0 = time.monotonic()
-                n = min(batch, particles - shown)
-                for _ in range(n):
+                for _ in range(batch):
                     if cfg_gun:
                         self.go(1, recordTrj=True, timer=False, save2Disk=False)
                     else:
@@ -215,14 +216,10 @@ class Launcher():
                         self.simOneEvent(recordTrj=True)
                     v.addTrj(self.getTrajectory())
                 v.pushTrj()
-                shown += n
-                print(f'stream: {shown}/{particles} trajectories '
-                      f'({time.monotonic() - t0:.2f}s per batch of {n})',
+                shown += batch
+                print(f'stream: {shown} trajectories '
+                      f'({time.monotonic() - t0:.2f}s per batch of {batch})',
                       flush=True)
-            # batches done: keep serving the last scene until the viewer
-            # leaves (the idle timeout reaps the server by itself)
-            while server.running:
-                time.sleep(0.5)
         finally:
             try:
                 stop_web_service(server)
