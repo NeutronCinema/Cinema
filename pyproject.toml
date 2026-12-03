@@ -50,10 +50,6 @@ viz-web = [ "pyvista[jupyter]", "tetgen" ]
 
 
 
-
-
-
-
 # [project.scripts]
 # my_package_cli = 'my_package.console:run'
 
