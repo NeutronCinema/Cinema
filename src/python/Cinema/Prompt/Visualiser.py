@@ -75,7 +75,7 @@ def is_jupyterlab_session() -> bool:
 
 def launch_web_service(plotter, mode='client', port=0, host=None,
                        open_browser=True, block=True, ready_timeout=30.0,
-                       timeout=0):
+                       timeout=0, animate=False, animation_delay=None):
     """Serve any pyvista Plotter in a web browser via pyvista's trame backend.
 
     The browser gets the standard pyvista trame UI (camera presets, screenshot
@@ -90,7 +90,7 @@ def launch_web_service(plotter, mode='client', port=0, host=None,
             a UI switch between the two.
         port: port to serve on, 0 picks a free port.
         host: interface to bind, default 127.0.0.1 (or $TRAME_DEFAULT_HOST).
-        open_browser: try to open the URL in a browser once the server is up.
+        open_browser: try to open a URL in a browser once the server is up.
         block: True serve until Ctrl+C/SIGTERM and return None; False serve
             from a background thread and return the trame server (stop it
             with :func:`stop_web_service`).
@@ -100,6 +100,16 @@ def launch_web_service(plotter, mode='client', port=0, host=None,
             (this also fires if no client ever connects).  0 (default)
             serves until Ctrl+C/SIGTERM.  A grace period (e.g. 300) absorbs
             page refreshes and reconnect blips.
+        animate: keep pushing scene deltas to already-connected browsers as
+            the plotter changes (a task on the server's event loop re-serial-
+            izes the scene every ``animation_delay`` seconds).  Needed when
+            another thread mutates the plotter while serving: a viewer.
+            update() called from the main thread would publish through
+            wslink's asyncio.get_event_loop() fallback loop, which never
+            runs, so those publishes are silently dropped.
+        animation_delay: scene re-serialization period in seconds while
+            animate is on (default 0.01; ~0.1 keeps live streaming fresh
+            without re-serializing an idle scene ~100x/s).
     """
     try:
         from pyvista.trame.jupyter import initialize, build_url
@@ -122,7 +132,10 @@ def launch_web_service(plotter, mode='client', port=0, host=None,
     html_widgets.initialize(server)
     vtk_widgets.initialize(server)
     (vuetify2 if server.client_type == 'vue2' else vuetify3).initialize(server)
-    initialize(server, plotter, mode=mode)
+    viewer = initialize(server, plotter, mode=mode, animate=animate)
+    if animation_delay is not None:
+        viewer.animation_delay = float(animation_delay)
+    server._prompt_viz_viewer = viewer   # e.g. live animation_delay tuning
 
     url_host = 'localhost' if bind_host in ('', '0.0.0.0', '::') else bind_host
     def _on_ready(**_):
@@ -213,6 +226,10 @@ class Visualiser():
         self._selected_actor = None
         self._trj=pv.MultiBlock()
         self._redpoints=pv.MultiBlock()
+        # live datasets behind the streaming actor pair (set on the first
+        # showTrjBatch flush, then mutated in place - see showTrjBatch)
+        self._stream_trj = None
+        self._stream_hits = None
         self._hidden_meshes = []
         self._window_size = window_size
         self._load_plotter()
@@ -332,6 +349,63 @@ class Visualiser():
             self._redpoints.append(point_cloud)
             point_cloud.add_field_data(['a neutron trajectory'], 'mesh_info')
         self._trj.append(line)
+
+    def showTrjBatch(self, trj, hits):
+        """Put one trajectory batch on screen as the streaming actor pair.
+        The first flush creates the named pair; every later flush MUTATES the
+        same dataset instances (points/lines) instead of re-adding the
+        actors: the browser then only has to apply a setPoints/setLines delta
+        on instances it already holds.  Re-adding (which removes and
+        re-creates the named actor each flush) made the vtk.js client throw
+        "can't access property 'apply'" on the sync calls, killing its render
+        loop a few seconds into a session.  `trj`/`hits` are the combined
+        PolyData of a batch - what pushTrj() returns, so a replay loop can
+        re-show archived batches without touching the pending MultiBlocks.
+        Not registered in _mesh_actor_pair (desktop picking): the pair would
+        grow one stale entry per flush.
+        """
+        if trj is not None:
+            if not isinstance(trj, pv.PolyData):
+                trj = trj.cast_to_polydata()
+            if self._stream_trj is None:
+                actor = self.plotter.add_mesh(trj, color='blue', opacity=0.4,
+                                              line_width=2,
+                                              name='cinema_trj_stream')
+                self._stream_trj = actor.mapper.dataset
+            else:
+                self._stream_trj.points = trj.points
+                self._stream_trj.lines = trj.lines
+        if hits is not None and hits.points.size > 0:
+            if self._stream_hits is None:
+                actor = self.plotter.add_mesh(hits, color='red', opacity=0.3,
+                                              point_size=6,
+                                              name='cinema_trj_stream_hits')
+                self._stream_hits = actor.mapper.dataset
+            else:
+                # vertices only: replacing points is the whole update
+                self._stream_hits.points = hits.points
+        # add_mesh renders by itself; the in-place mutations above do not, so
+        # force one render to push the scene delta to connected browsers
+        self.plotter.render()
+
+    def pushTrj(self):
+        """Flush the trajectories accumulated since the last call into one
+        replaceable actor pair (streaming display) and return that pair as
+        ``(trj, hits)`` combined PolyData (either may be None) - archive the
+        return value to replay the batch later via showTrjBatch().
+        """
+        trj = hits = None
+        if self._trj.keys() != []:
+            # merge (not MultiBlock.combine: that yields an UnstructuredGrid,
+            # which has no .lines for showTrjBatch's in-place update) so the
+            # batch stays a PolyData of line cells
+            trj = pv.merge(list(self._trj), merge_points=False)
+            self._trj = pv.MultiBlock()
+        if self._redpoints.keys() != []:
+            hits = pv.merge(list(self._redpoints), merge_points=False)
+            self._redpoints = pv.MultiBlock()
+        self.showTrjBatch(trj, hits)
+        return trj, hits
 
     def loadMesh(self, nSegments=30, doDumpMesh=False, combineMesh=False, byMat=False, geoClip=False):
         if geoClip:
@@ -460,7 +534,8 @@ class Visualiser():
         else:
             self.plotter.show(title='Cinema Visualiser')
 
-    def show_web(self, mode='client', port=0, host=None, open_browser=True, timeout=0):
+    def show_web(self, mode='client', port=0, host=None, open_browser=True,
+                 timeout=0, animate=False, animation_delay=None):
         """Plot the geometry and trajectories, then serve the window in a browser.
 
         Blocks until Ctrl+C/SIGTERM, or until the idle ``timeout`` (if > 0)
@@ -470,7 +545,8 @@ class Visualiser():
         window and trame would reject the plotter afterwards.
         """
         launch_web_service(self.plotter, mode=mode, port=port, host=host,
-                           open_browser=open_browser, block=True, timeout=timeout)
+                           open_browser=open_browser, block=True, timeout=timeout,
+                           animate=animate, animation_delay=animation_delay)
 
 class PtPlotter(pv.Plotter):
     def __init__(self, window_size=None, off_screen=False):

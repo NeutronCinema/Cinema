@@ -27,7 +27,36 @@ if os.getenv('CINEMAPATH') is None:
     os.environ["CINEMAPATH"] = cwdir = os.path.dirname(__file__)
     sys.path.append(os.getcwd())
     sys.path.append(os.path.dirname(__file__))
-    os.environ["NCRYSTAL_DATA_PATH"] = os.path.join(cwdir, 'ncmat')
+    # prepend, never clobber: a deployment-provided NCRYSTAL_DATA_PATH (e.g.
+    # the job service's /data/materials for generated samples) must survive;
+    # the bundled ncmat dir stays first so same-name resolution is unchanged
+    _dp = os.getenv('NCRYSTAL_DATA_PATH')
+    _defdir = os.path.join(cwdir, 'ncmat')
+    os.environ["NCRYSTAL_DATA_PATH"] = _defdir if not _dp else _defdir + ':' + _dp
 
-from .array import CinemaXY, CinemaXYZ, CinemaArray
+from importlib import import_module
+
 __all__ = ["CinemaXY", "CinemaXYZ", "CinemaArray"]
+
+# The array helpers transitively load the ctypes engine (.array ->
+# .convertor -> .Interface dlopens libprompt_core.so at import time), so
+# importing them eagerly here made EVERY Cinema.* import - Cinema.Service's
+# engine-free client included - require a loadable .so on the machine.
+# They resolve lazily now (PEP 562): `from Cinema import CinemaXY` still
+# works exactly as before, but merely importing the package no longer
+# touches the engine - submit-only machines (the [client] extra) work
+# without a configured cinema build.
+_LAZY = {"CinemaXY": ".array", "CinemaXYZ": ".array", "CinemaArray": ".array"}
+
+
+def __getattr__(name):
+    module = _LAZY.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value  # resolve once, bypass __getattr__ afterwards
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY))

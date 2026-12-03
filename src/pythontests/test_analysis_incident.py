@@ -72,6 +72,56 @@ def test_from_string_parses_full_config():
     assert params.sample_position == (0.0, 0.0, 0.0)
 
 
+# --------------------------------------------- from_string error handling
+def test_from_string_unknown_key_raises_instead_of_dropping():
+    # a typo used to be silently ignored, leaving a bare "must specify
+    # either energy or wavelength" error that hid the actual mistake
+    with pytest.raises(ValueError, match="Unknown incident parameter 'inc_ekin'"):
+        ScatteringAngleParameters.from_string(
+            'inc_ekin=0.005;incident_direction=(0,0,1)')
+
+
+def test_from_string_malformed_pair_raises():
+    with pytest.raises(ValueError, match='Malformed incident parameter'):
+        ScatteringAngleParameters.from_string(
+            'incident_wavelength_A=4;oops')
+
+
+def test_from_string_tolerates_trailing_separator():
+    # a trailing ';' used to crash the key=value unpack
+    params = EnergyTransferOmegaParameters.from_string('incident_wavelength_A=4;')
+    assert params.incident_wavelength_A == pytest.approx(4.0)
+
+
+def test_zero_incident_direction_raises():
+    # (0,0,0) silently degenerated every angle/Q to a constant
+    with pytest.raises(ValueError, match='nonzero'):
+        ScatteringAngleParameters(
+            incident_wavelength_A=_WL, incident_direction=(0.0, 0.0, 0.0))
+
+
+# ------------------------------------------ accepted_keys form metadata
+def test_accepted_keys_advertise_the_full_surface():
+    assert ScatteringAngleParameters.accepted_keys() == (
+        'incident_energy_eV', 'incident_wavelength_A',
+        'incident_direction', 'sample_position')
+    assert MomentumTransferQParameters.accepted_keys() == (
+        'incident_energy_eV', 'incident_wavelength_A',
+        'incident_direction', 'sample_position')
+
+
+def test_accepted_keys_omega_is_energy_only():
+    # omega compares energies only - a form must not offer geometry inputs
+    assert EnergyTransferOmegaParameters.accepted_keys() == (
+        'incident_energy_eV', 'incident_wavelength_A')
+
+
+def test_from_string_omega_rejects_geometry_keys():
+    with pytest.raises(ValueError, match='Unknown incident parameter'):
+        EnergyTransferOmegaParameters.from_string(
+            'incident_wavelength_A=4;incident_direction=(0,0,1)')
+
+
 # ------------------------------------------------- MomentumTransferQ calc
 def test_q_backscatter_elastic_is_two_k():
     params = MomentumTransferQParameters(

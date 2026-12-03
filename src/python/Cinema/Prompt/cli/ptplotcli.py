@@ -116,7 +116,8 @@ class MCPLDataCfgStr(_ParticleParameterCfgStr):
     
     This class parses configuration strings in the format:
     "filename.mcpl;x=time;bmin=0;bmax=10;bnum=50;
-    incident_params=[incident_energy_eV=123.45;incident_wavelength_A=1.234;incident_direction=(0.1,0.2,0.3);sample_position=(0.0,0.0,0.0)]"
+    incident_params=[incident_wavelength_A=1.234;incident_direction=(0.1,0.2,0.3);sample_position=(0.0,0.0,0.0)]"
+    (exactly one of incident_energy_eV / incident_wavelength_A)
     
     """
 

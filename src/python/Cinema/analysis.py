@@ -571,12 +571,16 @@ class IncidentParameters(ABC):
 # Validate inputs
         if self.incident_energy_eV <= 0:
             raise ValueError("Incident energy must be positive")
-        
+
         if len(self.incident_direction) != 3:
             raise ValueError("Incident direction must be a 3-element tuple")
-        
+
         if len(self.sample_position) != 3:
             raise ValueError("Sample position must be a 3-element tuple")
+
+        # a zero direction silently degenerates every angle/dot product
+        if not any(self.incident_direction):
+            raise ValueError("Incident direction must be a nonzero vector")
     
     @abstractmethod
     def calc(self, particle_data: dict) -> np.ndarray:
@@ -595,29 +599,58 @@ class IncidentParameters(ABC):
         """
         pass
     
+    # keys from_string() (and __init__) accepts; subclasses narrow this -
+    # e.g. ω derives nothing from geometry, so its class drops both vectors
+    ACCEPTED_KEYS = ('incident_energy_eV', 'incident_wavelength_A',
+                     'incident_direction', 'sample_position')
+
+    @classmethod
+    def accepted_keys(cls) -> Tuple[str, ...]:
+        """The keys this class's from_string()/__init__ accept - form metadata
+        for frontends building incident-parameter input UIs."""
+        return tuple(cls.ACCEPTED_KEYS)
+
     @classmethod
     def from_string(cls, params_str: str) -> 'IncidentParameters':
         """
         Create IncidentParameters instance from string.
-        
+
         Args:
-            params_str: String in format "inc_ekin=123.45;inc_wl=1.234;inc_dir=(0.1,0.2,0.3);inc_sample=(0.0,0.0,0.0)"
-        
+            params_str: String in format
+                "incident_energy_eV=0.005;incident_direction=(0,0,1);sample_position=(0,0,0)" -
+                semicolon-separated key=value pairs; exactly one of
+                incident_energy_eV (eV) / incident_wavelength_A (Å) is required,
+                vectors are "(x,y,z)" with incident_direction unitless (normalized
+                by the caller) and sample_position in cm.
+
         Returns:
             IncidentParameters: Instance with parsed parameters
+
+        Raises:
+            ValueError: On unknown keys (listed), malformed pairs, or values
+                __init__ rejects - nothing is silently dropped
         """
-        # Parse the string
         params = {}
         for param in params_str.split(';'):
-            key, value = param.split('=')
+            if not param.strip():  # tolerate trailing/doubled separators
+                continue
+            key, sep, value = param.partition('=')
+            if not sep:
+                raise ValueError(
+                    f"Malformed incident parameter {param.strip()!r} "
+                    "(expected key=value)")
             key = key.strip()
             value = value.strip()
-            
-            if key == 'incident_energy_eV' or key == 'incident_wavelength_A':
+
+            if key not in cls.ACCEPTED_KEYS:
+                raise ValueError(
+                    f"Unknown incident parameter {key!r} "
+                    f"(accepted: {', '.join(cls.ACCEPTED_KEYS)})")
+            if key in ('incident_energy_eV', 'incident_wavelength_A'):
                 params[key] = float(value)
-            elif key == 'incident_direction' or key == 'sample_position':
+            else:  # vector keys
                 params[key] = tuple(float(x.strip()) for x in value.strip('()').split(','))
-        
+
         return cls(**params)
 
     def __str__(self) -> str:
@@ -675,11 +708,14 @@ class MomentumTransferQParameters(IncidentParameters):
 class EnergyTransferOmegaParameters(IncidentParameters):
     """
     Parameters for calculating energy transfer ω.
-    
+
     Required for: ENERGY_TRANSFER_OMEGA
     """
-    
-    def __init__(self, 
+
+    # ω compares energies only - geometry keys are not part of its input
+    ACCEPTED_KEYS = ('incident_energy_eV', 'incident_wavelength_A')
+
+    def __init__(self,
                  incident_energy_eV: float = None,
                  incident_wavelength_A: float = None):
         """
@@ -1245,17 +1281,21 @@ class MCPL_Analyzer_2D(Hist2D):
             if len(pb.ekin) == 0:
                 continue
             
-            # Get x values
+            # Get x values (converted to the demanded unit, like the 1D
+            # analyzer - without this the fill lands outside the bins
+            # whenever the demanded unit differs from the file's native one)
             if self.x_para.is_calculated():
                 x_values = self._get_values_for_block(pb, self.x_para, self.x_incident_params)
             else:
                 x_values = getattr(pb, self.x_para.value)
-            
-            # Get y values
+            x_values = self.x_unit_converter(x_values)
+
+            # Get y values (same unit conversion)
             if self.y_para.is_calculated():
                 y_values = self._get_values_for_block(pb, self.y_para, self.y_incident_params)
             else:
                 y_values = getattr(pb, self.y_para.value)
+            y_values = self.y_unit_converter(y_values)
             
             # Fill histogram with valid pairs
             if len(x_values) > 0 and len(y_values) > 0 and len(x_values) == len(y_values):
