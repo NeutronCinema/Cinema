@@ -4,9 +4,9 @@ __pycache__
 *virenv
 cinemabin
 external
-
-
-
+# dev-only symlink into the split-out web stack (external/cinema-service-web);
+# never tracked - see that repo's README
+src/python/Cinema/Service
 *rundir
 docs
 
