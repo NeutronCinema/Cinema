@@ -86,7 +86,7 @@ def _isNcrystalStdlibFile(fname):
     return fname in _ncrystalStdlibFiles if _ncrystalStdlibFiles else True
 
 
-def _validateNccfgFiles(cfg):
+def validate_nccfg_files(cfg):
     """Pre-check that data files referenced in an NCrystal config string exist.
 
     NCrystal errors (e.g. NCrystal::Error::FileNotFound) cross the bare
@@ -191,7 +191,7 @@ def _getNcrystalCApi():
     return _ncrystalCApi
 
 
-def _validateNccfgContent(cfg):
+def validate_nccfg_content(cfg):
     """Pre-check an NCrystal config string against the real NCrystal parser.
 
     Raises ValueError with the NCrystal error message on rejection. Fails
@@ -253,6 +253,12 @@ def _validateNccfgContent(cfg):
 _nccfgQuoteRegex = re.compile(r"nccfg='([^']*)'")
 
 
+# deprecated underscore spellings (one cycle): geo.py and any external
+# code importing the old names keep working until the next minor release
+_validateNccfgFiles = validate_nccfg_files
+_validateNccfgContent = validate_nccfg_content
+
+
 def _validateMatCfg(cfg):
     """Validate a volume material cfg: data files and NCrystal cfg content.
 
@@ -260,17 +266,17 @@ def _validateMatCfg(cfg):
     content-checked; other physics families (e.g. idealElaScat) and raw
     compound-material cfgs are decided by the C++ side.
     """
-    _validateNccfgFiles(cfg)
+    validate_nccfg_files(cfg)
     if not isinstance(cfg, str):
         return
     match = _nccfgQuoteRegex.search(cfg)
     if match:
         if 'physics=ncrystal' in cfg:
-            _validateNccfgContent(match.group(1))
+            validate_nccfg_content(match.group(1))
     elif 'physics=' not in cfg:
         # no physics= key: the C++ parser falls back to treating the whole
         # string as a raw NCrystal cfg
-        _validateNccfgContent(cfg)
+        validate_nccfg_content(cfg)
 
 
 def wrapRawNccfg(cfg):
@@ -299,8 +305,8 @@ class Material(ConfigString):
     def __init__(self, nccfg=None) -> None:
         super().__init__()
         self.cfg_physics='ncrystal'
-        _validateNccfgFiles(nccfg)
-        _validateNccfgContent(nccfg)
+        validate_nccfg_files(nccfg)
+        validate_nccfg_content(nccfg)
         self.cfg_nccfg = nccfg
         self.cfg_scatter_bias = 1.
         self.cfg_abs_bias = 1.
@@ -334,8 +340,8 @@ class Material(ConfigString):
             "factor; see setBiasAbsp for weight-based absorption biasing.")
 
     def cfgMaterial(self, cfg):
-        _validateNccfgFiles(cfg)
-        _validateNccfgContent(cfg)
+        validate_nccfg_files(cfg)
+        validate_nccfg_content(cfg)
         self.cfg_nccfg = cfg
     
     @property

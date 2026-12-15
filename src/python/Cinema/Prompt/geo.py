@@ -26,7 +26,7 @@ from ..Interface import *
 from .Mesh import _pt_Transformation3D_transform
 from copy import deepcopy
 from .scorer import Scorer
-from .physics import _validateNccfgFiles, _validateMatCfg, wrapRawNccfg
+from .physics import validate_nccfg_files, _validateMatCfg, wrapRawNccfg
 
 __all__ = ['Volume', 'Transformation3D']
 
@@ -685,7 +685,7 @@ class Volume:
         else:
             import re
             if isinstance(scorer, str):
-                _validateNccfgFiles(scorer)
+                validate_nccfg_files(scorer)
                 nameList = scorer.split(';')
                 name = [n for n in nameList if 'name' in n][0]
                 name = re.search(r'=.*', name)
@@ -695,7 +695,7 @@ class Volume:
                 self.__class__.scorer_dict[name] = scorer
             else:
                 cfg = scorer.cfg
-                _validateNccfgFiles(cfg)
+                validate_nccfg_files(cfg)
                 self._raiseIfScorerNameTaken(scorer.cfg_name)
                 raiseOnBridgeError(_pt_ResourceManager_addScorer(self.volid, cfg.encode('utf-8'), cppScorer))
                 self.__class__.scorer_dict[scorer.cfg_name] = cfg
@@ -707,7 +707,7 @@ class Volume:
         Args:
             cfg (str): Surface physics configuration string
         """
-        _validateNccfgFiles(cfg)
+        validate_nccfg_files(cfg)
         raiseOnBridgeError(_pt_ResourceManager_addSurface(self.volid, cfg.encode('utf-8')))
 
     def placeChild(self, name, logVolume, transf=None, scorerGroup=0, checkOverlap=True):

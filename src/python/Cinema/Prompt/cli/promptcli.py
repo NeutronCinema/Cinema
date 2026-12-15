@@ -3,22 +3,17 @@
 from Cinema.Prompt import Prompt, PromptMPI, Visualiser
 from Cinema.Prompt.launcher import Launcher
 from Cinema.Prompt.gun import Gun
+from Cinema.Prompt.api import analyze_class_constructor, get_classes_from_filepath, resolve_hint_kind
 import argparse
 import ast
 import inspect
-import importlib.util
-import types
 from Cinema.Interface.Utils import findData
 import os
 import sys
-from typing import Dict, Any, Type, Optional, List, Set, get_type_hints, get_origin, get_args, Union, TypeVar
+from typing import Dict, Any, Type, Optional, List, Set, TypeVar
 
 T = TypeVar('T')
 
-# get_origin markers of both union spellings: `typing.Union[...]` and PEP 604 `X | None`
-_UNION_ORIGINS = {Union}
-if hasattr(types, 'UnionType'):
-    _UNION_ORIGINS.add(types.UnionType)
 
 def str_or_float(value: str):
     import re
@@ -52,37 +47,6 @@ def _web_kwargs(args):
                 web_host=args.web_host, web_open_browser=args.web_open_browser,
                 web_timeout=args.web_timeout)
 
-def load_module_from_file(file_path: str):
-    spec = importlib.util.spec_from_file_location("module.name", file_path)
-    if spec is None or spec.loader is None:
-        raise ValueError(f"Cannot import file: {file_path}")
-    
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-def get_classes_from_module(module):
-    return {
-        name: obj for name, obj in inspect.getmembers(module, inspect.isclass)
-        if obj.__module__ == module.__name__
-    }
-
-def get_classes_from_filepath(pyScriptPath : str):
-    """Get classes defined in a `.py` file located at path
-
-    Parameters
-    ----------
-    pyScriptPath : str
-        Simulation definition Python script.
-    """
-    
-    module = load_module_from_file(pyScriptPath)
-    if module is None:
-        raise ValueError(f"Cannot load file: {pyScriptPath}")
-    
-    classes = get_classes_from_module(module)
-    return classes
-
 def get_classes_from_base_class(targetClass : Type[T], classes : dict) -> T:
     baseclasses =[]
     # outputClass = []
@@ -97,51 +61,6 @@ def get_classes_from_base_class(targetClass : Type[T], classes : dict) -> T:
                         f"Availables: {available_classes}")
     
     return outputClass
-
-def analyze_class_constructor(cls):
-    sig = inspect.signature(cls.__init__)
-    type_hints = get_type_hints(cls.__init__)
-    
-    params_info = {}
-    
-    for param_name, param in sig.parameters.items():
-        if param_name == 'self':
-            continue
-            
-        param_info = {
-            'default': param.default,
-            'required': param.default is inspect.Parameter.empty,
-            'type': type_hints.get(param_name, Any),
-            'annotation': param.annotation
-        }
-        
-        params_info[param_name] = param_info
-
-    return params_info
-
-def resolve_hint_kind(hint, default=inspect.Parameter.empty):
-    """Degrade a constructor type hint to the plain builtin kind the CLI parses
-
-    `Optional[X]` drops its NoneType member and degrades to `X`, list/dict
-    generics (e.g. `List[float]`) degrade to `list`/`dict`, and an `Any` or
-    missing hint borrows the kind of the default value. Returns None when no
-    builtin kind applies (the option then stays a plain string, coerced later
-    by `str_or_float`).
-    """
-    if hint is Any or hint is inspect.Parameter.empty:
-        if default is not inspect.Parameter.empty and \
-                type(default) in (list, dict, int, float, str, bool):
-            return type(default)
-        return None
-    if get_origin(hint) in _UNION_ORIGINS:
-        members = [a for a in get_args(hint) if a is not type(None)]
-        if len(members) != 1:
-            return None
-        hint = members[0]
-    origin = get_origin(hint)
-    if origin in (list, dict):
-        return origin
-    return hint if hint in (list, dict, int, float, str, bool) else None
 
 def build_argument_help(info: Dict[str, Any]) -> str:
     help_parts = []

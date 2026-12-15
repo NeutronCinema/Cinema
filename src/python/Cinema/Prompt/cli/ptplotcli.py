@@ -15,6 +15,7 @@ from Cinema.analysis import ParticleParameter
 from dataclasses import dataclass, fields
 from typing import Optional, Union, Literal
 from Cinema.analysis import IncidentParameters
+from Cinema.Prompt.api import particle_parameters
 plotStyle()
 
 try:
@@ -24,8 +25,11 @@ except ImportError as e:
     print(f"Failed to import CinemaXY class: {e}")
     sys.exit(1)
 
-AVAILABLE_PARTICLE_PARAMETERS = ['time', 'ekin', 'x', 'y', 'z', 'ux', 'uy', 'uz',
-                                 'momentum_transfer_q', 'energy_transfer_omega', 'scattering_angle', 'wavelength', 'velocity']
+# the plottable-parameter table lives in Cinema.Prompt.api now - a CLI
+# module is no home for a foreign consumer's import surface (and ptplotcli
+# imports are heavy: CinemaXY + sys.exit on a missing optional dep). The
+# name is kept: argparse choices and _show_para_units both reference it.
+AVAILABLE_PARTICLE_PARAMETERS = particle_parameters()
 
 def _show_para_units():
     for para in AVAILABLE_PARTICLE_PARAMETERS:
