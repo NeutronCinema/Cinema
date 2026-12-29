@@ -23,6 +23,20 @@
 #include <stdlib.h>
 #include <memory.h>
 #include "PTMCPLBinaryWrite.hh"
+#include "PTUnitSystem.hh"
+
+// eV/mm/s -> MeV/cm/ms boundary factors, quotients of the Unit:: ladder
+// (single source, PTUnitSystem.hh). Bit-identical to the literals they
+// replaced - pinned by the static_asserts below and mirrored in
+// PTParticleTap.cc, so .mcpl entries and tap records agree bitwise.
+namespace {
+  constexpr double kMM2CM  = Prompt::Unit::mm / Prompt::Unit::cm;
+  constexpr double kEV2MEV = Prompt::Unit::eV / Prompt::Unit::MeV;
+  constexpr double kS2MS   = Prompt::Unit::s  / Prompt::Unit::ms;
+  static_assert(kMM2CM == 0.1,   "mm->cm factor must stay bit-identical");
+  static_assert(kEV2MEV == 1e-6, "eV->MeV factor must stay bit-identical");
+  static_assert(kS2MS == 1e3,    "s->ms factor must stay bit-identical");
+}
 
 
 Prompt::MCPLBinaryWrite::MCPLBinaryWrite(const std::string &fn, bool enable_double,  bool enable_extra3double, bool enable_extraUnsigned, bool compress)
@@ -95,12 +109,12 @@ void Prompt::MCPLBinaryWrite::write(const Particle &p, int scatterNumber)
 
   //position in centimeters:
   const Vector &pos = p.getPosition();
-  m_particleInFile->position[0] = pos.x()*0.1;
-  m_particleInFile->position[1] = pos.y()*0.1;
-  m_particleInFile->position[2] = pos.z()*0.1;
+  m_particleInFile->position[0] = pos.x()*kMM2CM;
+  m_particleInFile->position[1] = pos.y()*kMM2CM;
+  m_particleInFile->position[2] = pos.z()*kMM2CM;
 
   //kinetic energy in MeV:
-  m_particleInFile->ekin = p.getEKin()*1e-6;
+  m_particleInFile->ekin = p.getEKin()*kEV2MEV;
 
   const Vector &dir = p.getDirection();
 
@@ -109,7 +123,7 @@ void Prompt::MCPLBinaryWrite::write(const Particle &p, int scatterNumber)
   m_particleInFile->direction[2] = dir.z();
 
   //time in milliseconds:
-  m_particleInFile->time = p.getTime()*1e3;
+  m_particleInFile->time = p.getTime()*kS2MS;
 
   //weight in unspecified units:
   m_particleInFile->weight = p.getWeight();
@@ -122,7 +136,7 @@ void Prompt::MCPLBinaryWrite::write(const Particle &p, int scatterNumber)
     // use polarisation to store scatter number info
     m_particleInFile->polarisation[0] = p.getSurviveP();
     m_particleInFile->polarisation[1] = static_cast<double>(scatterNumber);
-    m_particleInFile->polarisation[2] = (p.getEKin0()-p.getEKin())*1e-6; // energy loss in MeV
+    m_particleInFile->polarisation[2] = (p.getEKin0()-p.getEKin())*kEV2MEV; // energy loss in MeV
   }
 
 
@@ -138,12 +152,12 @@ void Prompt::MCPLBinaryWrite::write(const Particle &p)
 
   //position in centimeters:
   const Vector &pos = p.getPosition();
-  m_particleInFile->position[0] = pos.x()*0.1;
-  m_particleInFile->position[1] = pos.y()*0.1;
-  m_particleInFile->position[2] = pos.z()*0.1;
+  m_particleInFile->position[0] = pos.x()*kMM2CM;
+  m_particleInFile->position[1] = pos.y()*kMM2CM;
+  m_particleInFile->position[2] = pos.z()*kMM2CM;
 
   //kinetic energy in MeV:
-  m_particleInFile->ekin = p.getEKin()*1e-6;
+  m_particleInFile->ekin = p.getEKin()*kEV2MEV;
 
   const Vector &dir = p.getDirection();
 
@@ -152,7 +166,7 @@ void Prompt::MCPLBinaryWrite::write(const Particle &p)
   m_particleInFile->direction[2] = dir.z();
 
   //time in milliseconds:
-  m_particleInFile->time = p.getTime()*1e3;
+  m_particleInFile->time = p.getTime()*kS2MS;
 
   //weight in unspecified units:
   m_particleInFile->weight = p.getWeight();
