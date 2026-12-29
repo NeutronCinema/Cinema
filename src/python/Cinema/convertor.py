@@ -28,6 +28,7 @@ both scalar and numpy array inputs.
 """
 
 from Cinema.Interface import *
+from Cinema.Interface import units as _units
 import numpy as np
 
 # Basic conversion functions (using eV units)
@@ -46,15 +47,16 @@ _ekin2wl_vec = np.vectorize(_ekin2wl)
 _ekin2v_vec = np.vectorize(_ekin2v)
 _v2ekin_vec = np.vectorize(_v2ekin)
 
-# Unit conversion constants
+# Unit conversion constants — factors come from Cinema.Interface.units
+# (single source, literal-valued there; plain aliases here, no division).
 # regression 2026-10-10: _eV2meV/_meV2eV used to be inverted (1e-3/1e3), so
 # 25.3 meV converted to 25300 eV instead of 0.0253 eV
-_eV2MeV = 1e-6
-_MeV2eV = 1e6
-_eV2keV = 1e-3
-_keV2eV = 1e3
-_eV2meV = 1e3
-_meV2eV = 1e-3
+_eV2MeV = _units.eV_per_MeV
+_MeV2eV = _units.MeV_per_eV
+_eV2keV = _units.eV_per_keV
+_keV2eV = _units.keV_per_eV
+_eV2meV = _units.eV_per_meV
+_meV2eV = _units.meV_per_eV
 
 def _is_array_like(x):
     """Check if input is array-like (numpy array, list, tuple, etc.)."""
