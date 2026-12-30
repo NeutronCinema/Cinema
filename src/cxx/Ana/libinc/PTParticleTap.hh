@@ -29,23 +29,25 @@
 
 namespace Prompt {
 
-  // Wire format v1 (frozen 2026-12-25, docs/plans/kafka-particle-stream.md):
-  // field set/semantics mirror mcpl_particle_t incl. the Cinema overload of
-  // the polarisation triple; storage is float32 exactly like the f32 .mcpl
-  // files KillerMCPL writes (doubleprec=false), so a tapped record and the
-  // same particle in the .mcpl file are bit-identical. 56 bytes (12 float32
-  // + 2 int32), packed, little-endian. Add fields at the end only, never
-  // reorder. (The first draft of the plan doc said 52 - an arithmetic slip
-  // the static_assert below caught at compile time.)
+  // Wire format v1 - the frozen authority is cinema-kafka-stream
+  // docs/wire-format.md (2026-12-30 realignment: the field order below
+  // follows the wire layout; the 2026-12-25 draft order in
+  // docs/plans/kafka-particle-stream.md is superseded before any
+  // deployment). Field set/semantics mirror mcpl_particle_t incl. the
+  // Cinema overload of the polarisation triple; storage is float32 exactly
+  // like the f32 .mcpl files KillerMCPL writes (doubleprec=false), so a
+  // tapped record and the same particle in the .mcpl file are
+  // bit-identical. 56 bytes (12 float32 + 2 int32), packed, little-endian.
+  // Add fields at the end only, never reorder.
   #pragma pack(push, 1)
   struct TapRecord {
     float ekin;              // MeV
-    float polarisation[3];   // [0] survival probability; [1] scatter count (-3 = no counter attached);
-                             // [2] energy loss (E0 - E) in MeV
-    float position[3];       // cm, world frame
     float direction[3];      // unit vector, world frame
     float time;              // ms, t=0 = birth of the primary
     float weight;
+    float polarisation[3];   // [0] survival probability; [1] scatter count (-3 = no counter attached);
+                             // [2] energy loss (E0 - E) in MeV
+    float position[3];       // cm, world frame
     int32_t pdgcode;         // 2112 = neutron
     uint32_t userflags;      // eventID, truncated to 32 bit like the mcpl writer
   };

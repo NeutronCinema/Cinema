@@ -859,6 +859,229 @@ class MCPLOutHelper(MultiScatMixin1D):
         self.cobj = cobj
 
 
+# --- particle tap (streaming side-channel, see PTParticleTap.hh) ------------
+# extern "C" bridge to the C++ ParticleTap scorer: same ENTRY gate as
+# KillerMCPL, but instead of a file it hands fixed-size f32 records to a
+# Python callback batch by batch, or buffers them for drain().
+_particle_tap_callback_t = ctypes.CFUNCTYPE(None, type_voidp, ctypes.c_uint64,
+                                            type_voidp)
+_pt_ParticleTap_new = importFunc('pt_ParticleTap_new', type_voidp,
+                                 [type_cstr, type_uint, type_int, type_bool,
+                                  type_uint])
+_pt_ParticleTap_setCallback = importFunc('pt_ParticleTap_setCallback', None,
+                                         [type_voidp, _particle_tap_callback_t,
+                                          type_voidp])
+_pt_ParticleTap_drain = importFunc('pt_ParticleTap_drain', ctypes.c_uint64,
+                                   [type_voidp, type_voidp, ctypes.c_uint64])
+_pt_ParticleTap_flush = importFunc('pt_ParticleTap_flush', None, [type_voidp])
+_pt_ParticleTap_count = importFunc('pt_ParticleTap_count', ctypes.c_uint64,
+                                   [type_voidp])
+# pt_ParticleTap_delete exists on the C++ side but must NOT be used from
+# Python: the scorer is registered in the engine's ResourceManager the moment
+# make() attaches it, and the manager destroys it with the simulation - an
+# explicit delete would leave a dangling pointer behind (double destruct).
+
+# Wire format v1 (frozen, docs/plans/kafka-particle-stream.md): one record
+# per scored particle, MCPL units (MeV / cm / ms) so streaming consumers need
+# no conversion to look like an .mcpl file. Must stay byte-identical to the
+# C++ TapRecord (PTParticleTap.hh pins it with a static_assert); this dtype
+# is the Python-side authority for the layout.
+PARTICLE_TAP_DTYPE = np.dtype([
+    # Wire format v1, order and names follow cinema-kafka-stream
+    # docs/wire-format.md (RECORD_DTYPE there must stay identical to this).
+    ('ekin', '<f4'),            # kinetic energy, MeV
+    ('dir_x', '<f4'), ('dir_y', '<f4'), ('dir_z', '<f4'),
+                                # unit direction vector, world frame
+    ('time', '<f4'),            # ms, t=0 = birth of the primary
+    ('weight', '<f4'),          # statistical weight
+    ('survive_p', '<f4'),       # survival probability
+    ('scatter_num', '<f4'),     # scattering number, -3 = no counter attached
+    ('energy_loss', '<f4'),     # (E0-E) MeV
+    ('pos_x', '<f4'), ('pos_y', '<f4'), ('pos_z', '<f4'),
+                                # cm, world frame
+    ('pdgcode', '<i4'),         # 2112 = neutron
+    ('userflags', '<u4'),       # eventID, truncated to 32 bit like the
+                                # mcpl writer; unique particle id =
+                                # (run_id, rank, userflags)
+])
+assert PARTICLE_TAP_DTYPE.itemsize == 56, \
+    'particle tap wire format v1 must stay 56 bytes'
+
+# Volume.addScorer only keeps the scorer NAME, not the helper object, so
+# helpers that installed a callback are parked here: a garbage-collected
+# ctypes trampoline would leave a dangling function pointer in C++.
+_particle_tap_keepalive = set()
+
+
+class ParticleTapHelper:
+    """Stream scored particles out of the engine while the run is in progress.
+
+    Side tap next to MCPLOutHelper: attached to the same volume it scores
+    exactly the same particle stream (same ENTRY gate, pdg and scorer group)
+    but instead of writing an .mcpl file it emits fixed-size f32 records
+    (MCPL units, see PARTICLE_TAP_DTYPE) to a Python callback batch by batch,
+    or buffers them for drain(). The callback is the single handover point
+    for any streaming consumer - no transport knowledge lives here.
+
+    The callback runs on the transport thread: copy what is needed and
+    return quickly. The wrapper already copies every batch into a fresh
+    read-only array, so the array stays valid after the callback returns.
+
+    Keep the helper object alive for the whole simulation and call close()
+    (or use it as a context manager) after simulate() so the tail batch is
+    flushed and the callback is detached.
+
+    Example:
+
+        >>> tap = ParticleTapHelper('det_tap', groupID=100,
+        ...                         callback=collect_batch)
+        >>> tap.make(det)            # inside makeWorld, next to MCPLOutHelper
+        >>> sim.simulate(gun, 10000)
+        >>> tap.flush()              # tail batch through the callback
+        >>> tap.close()
+    """
+
+    def __init__(self, name, pdg: int = 2112, groupID: int = 0,
+                 kill: bool = False, batch_size: int = 4096,
+                 callback=None) -> None:
+        """
+        Args:
+            name (str): scorer name, unique across the world like every scorer
+            pdg (int): particle type gate (default 2112, neutron)
+            groupID (int): scorer group gate, must match the scorerGroup the
+                volume is placed with
+            kill (bool): kill the particle after scoring, like MCPLOutHelper
+            batch_size (int): records per callback invocation (0 = engine
+                default of 4096)
+            callback (callable): fn(records) receiving one structured array
+                per full batch; installed by make(), replace later with
+                setCallback()
+        """
+        if not isinstance(batch_size, int) or batch_size < 0:
+            raise ValueError(f'batch_size must be a non-negative int, got {batch_size!r}')
+        self.name = name
+        self.pdg = pdg
+        self.groupID = groupID
+        self.kill = kill
+        self.batch_size = batch_size
+        self.cobj = None
+        self._ctypes_cb = None
+        self._pending_callback = callback
+
+    def make(self, vol):
+        """Create the C++ scorer and attach it to a volume (same pattern as
+        MCPLOutHelper.make). Installs the callback given to __init__, if any.
+
+        Args:
+            vol (Volume): volume to score (typically the detector)
+        """
+        cobj = _pt_ParticleTap_new(self.name.encode('utf-8'), self.pdg,
+                                   self.groupID, self.kill, self.batch_size)
+        vol.addScorer(self, cobj)
+        self.cobj = cobj
+        _particle_tap_keepalive.add(self)
+        if self._pending_callback is not None:
+            self.setCallback(self._pending_callback)
+        return self
+
+    def setCallback(self, callback):
+        """Install fn(records) for every emitted batch, replacing any previous
+        one. Must be called after make().
+
+        Args:
+            callback (callable): fn(records) with records a read-only
+                structured array of PARTICLE_TAP_DTYPE
+        """
+        self._raiseIfNotMade('setCallback')
+
+        def _trampoline(records_ptr, count, _user):
+            # the C++ buffer is reused right after the callback returns; the
+            # string_at copy moves the bytes into an immutable bytes object
+            # owned by the array, so user code can hold onto it
+            if records_ptr and count:
+                raw = ctypes.string_at(records_ptr,
+                                       int(count) * PARTICLE_TAP_DTYPE.itemsize)
+                callback(np.frombuffer(raw, dtype=PARTICLE_TAP_DTYPE))
+
+        # keep the trampoline referenced on self: a garbage-collected ctypes
+        # callback is a dangling function pointer in C++
+        self._ctypes_cb = _particle_tap_callback_t(_trampoline)
+        _pt_ParticleTap_setCallback(self.cobj, self._ctypes_cb, None)
+
+    def drain(self):
+        """Return and clear all buffered records as a structured array
+        (no-callback mode: with a callback installed the batches are emitted
+        and nothing accumulates).
+
+        Returns:
+            np.ndarray: writable copy of the buffered records, possibly empty
+        """
+        self._raiseIfNotMade('drain')
+        chunk = self.batch_size or 4096
+        buf = np.empty(chunk, dtype=PARTICLE_TAP_DTYPE)
+        parts = []
+        while True:
+            got = int(_pt_ParticleTap_drain(self.cobj, buf.ctypes.data, chunk))
+            if got == 0:
+                break
+            parts.append(buf[:got].copy())
+        return np.concatenate(parts) if parts else np.empty(0, PARTICLE_TAP_DTYPE)
+
+    def flush(self):
+        """Push the partial tail batch through the callback (callback mode).
+        No-op without a callback."""
+        self._raiseIfNotMade('flush')
+        _pt_ParticleTap_flush(self.cobj)
+
+    def count(self):
+        """Total number of records scored so far (emitted and buffered).
+
+        Returns:
+            int: record count
+        """
+        self._raiseIfNotMade('count')
+        return int(_pt_ParticleTap_count(self.cobj))
+
+    def close(self):
+        """Flush the tail batch and detach the callback. Idempotent.
+
+        The C++ scorer itself is not deleted: like every scorer added through
+        Volume.addScorer it is owned by the engine's ResourceManager and
+        destroyed together with the simulation. Closing only parks this
+        helper - setCallback() can install a new callback for a later run.
+        """
+        if self.cobj is None or self._ctypes_cb is None:
+            return
+        try:
+            _pt_ParticleTap_flush(self.cobj)
+        finally:
+            # uninstall the trampoline so a later run cannot call a dead
+            # pointer; a NULL callback is safe, the C++ side guards it
+            _pt_ParticleTap_setCallback(self.cobj, _particle_tap_callback_t(),
+                                        None)
+            self._ctypes_cb = None
+            _particle_tap_keepalive.discard(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _raiseIfNotMade(self, what):
+        if self.cobj is None:
+            raise RuntimeError(
+                f"ParticleTapHelper '{self.name}' has no C++ object yet - "
+                f"call make(vol) before {what}()")
+
+
 # TODO:
 # Legacy Scorer class, to be reviewed and potentially deprecated
 class Scorer(ConfigString):

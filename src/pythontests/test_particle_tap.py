@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """ParticleTap vs KillerMCPL bitwise parity (engine side, no Kafka needed).
 
-Wire format v1 (docs/plans/kafka-particle-stream.md): a tapped record and the
-same particle written by KillerMCPL into a f32 .mcpl file must be bit-identical
+Wire format v1 (frozen authority: cinema-kafka-stream docs/wire-format.md;
+docs/plans/kafka-particle-stream.md is the superseded draft): a tapped record
+and the same particle written by KillerMCPL into a f32 .mcpl file must be
+bit-identical
 - both sides run the same double arithmetic and the same float32 truncation,
 so equality is exact, not approximate.
+
+Three ways to drive the same tap, each proven against the mcpl file:
+- mode 'drain':   raw ctypes bridge, records pulled with drain()
+- mode 'callback': raw ctypes bridge, batches pushed through a callback
+- mode 'helper':  the ParticleTapHelper wrapper end to end
 
 The simulation runs in a subprocess (same pattern as test_mcpl_units.py):
 KillerMCPL only closes its file when destroyed at interpreter exit, and the
@@ -21,25 +28,18 @@ import numpy as np
 import pytest
 
 from Cinema.Prompt.mcpl import PTMCPL
+from Cinema.Prompt.scorer import PARTICLE_TAP_DTYPE
 
-# Mirror of the C++ TapRecord (PTParticleTap.hh) - itemsize doubles as the
-# Python-side guard of the frozen 56-byte wire format v1.
-TAP_DTYPE = np.dtype([
-    ('ekin', '<f4'),
-    ('polarisation', '<f4', (3,)),
-    ('position', '<f4', (3,)),
-    ('direction', '<f4', (3,)),
-    ('time', '<f4'),
-    ('weight', '<f4'),
-    ('pdgcode', '<i4'),
-    ('userflags', '<u4'),
-])
+# Python-side guard of the frozen 56-byte wire format v1: the dtype authority
+# lives in Cinema.Prompt.scorer, this pins it against accidental drift.
+TAP_DTYPE = PARTICLE_TAP_DTYPE
 assert TAP_DTYPE.itemsize == 56
 
 NUM_PARTICLES = 10000
 
 # mode 'drain': no callback, test drains the buffered records afterwards.
 # mode 'callback': a ctypes callback collects every emitted batch.
+# mode 'helper': the ParticleTapHelper wrapper drives everything.
 _SIM_SCRIPT = textwrap.dedent('''
     import ctypes
     import sys
@@ -51,24 +51,14 @@ _SIM_SCRIPT = textwrap.dedent('''
     from Cinema.Prompt import Prompt
     from Cinema.Prompt.geo import Volume
     from Cinema.Prompt.solid import Box
-    from Cinema.Prompt.scorer import MCPLOutHelper
+    from Cinema.Prompt.scorer import (MCPLOutHelper, ParticleTapHelper,
+                                       PARTICLE_TAP_DTYPE as TAP_DTYPE)
 
     outdir, mode, batch, suffix = (sys.argv[1], sys.argv[2], int(sys.argv[3]),
                                    sys.argv[4])
     NUM = {num}
     GUN_CFG = ("gun=MaxwellianGun;src_w=2;src_h=2;src_z=-100;slit_w=2;"
                "slit_h=2;slit_z=1e99;temperature=293;")
-
-    TAP_DTYPE = np.dtype([
-        ('ekin', '<f4'),
-        ('polarisation', '<f4', (3,)),
-        ('position', '<f4', (3,)),
-        ('direction', '<f4', (3,)),
-        ('time', '<f4'),
-        ('weight', '<f4'),
-        ('pdgcode', '<i4'),
-        ('userflags', '<u4'),
-    ])
 
     TapCallback = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64,
                                    ctypes.c_void_p)
@@ -83,13 +73,24 @@ _SIM_SCRIPT = textwrap.dedent('''
                            [type_voidp])
 
     batches = []
-    cb = None
-    if mode == 'callback':
-        def _on_batch(records, count, _user):
-            # copy immediately: the buffer is reused by the next batch
-            data = ctypes.string_at(records, int(count) * TAP_DTYPE.itemsize)
-            batches.append(np.frombuffer(data, dtype=TAP_DTYPE).copy())
-        cb = TapCallback(_on_batch)
+    def _on_batch(records, count, _user):
+        # copy immediately: the buffer is reused by the next batch
+        data = ctypes.string_at(records, int(count) * 56)
+        batches.append(np.frombuffer(data, dtype=np.dtype([
+            ('ekin', '<f4'),
+            ('dir_x', '<f4'), ('dir_y', '<f4'), ('dir_z', '<f4'),
+            ('time', '<f4'), ('weight', '<f4'),
+            ('survive_p', '<f4'), ('scatter_num', '<f4'),
+            ('energy_loss', '<f4'),
+            ('pos_x', '<f4'), ('pos_y', '<f4'), ('pos_z', '<f4'),
+            ('pdgcode', '<i4'), ('userflags', '<u4')])))
+    cb = TapCallback(_on_batch) if mode == 'callback' else None
+
+    def _collect(arr):
+        batches.append(np.array(arr, dtype=arr.dtype))
+    tap_helper = (ParticleTapHelper('parity_tap' + suffix, 2112, 100, False,
+                                    batch, callback=_collect)
+                  if mode == 'helper' else None)
 
     class TapHandle:
         """Minimal Python handle for Volume.addScorer(pyscorer, cobj)."""
@@ -106,29 +107,46 @@ _SIM_SCRIPT = textwrap.dedent('''
             mcpl_out = MCPLOutHelper(mcpl_name, 2112, 100, kill=False,
                                      compress=False)
             mcpl_out.make(det)
-            cobj = tap_new(('parity_tap' + suffix).encode(), 2112, 100, False,
-                           batch)
-            if mode == 'callback':
-                tap_set_cb(cobj, cb, None)
-            det.addScorer(TapHandle('parity_tap' + suffix, cobj), cobj)
+            if mode == 'helper':
+                tap_helper.make(det)
+            else:
+                cobj = tap_new(('parity_tap' + suffix).encode(), 2112, 100,
+                               False, batch)
+                if mode == 'callback':
+                    tap_set_cb(cobj, cb, None)
+                det.addScorer(TapHandle('parity_tap' + suffix, cobj), cobj)
+                MySim.cobj = cobj
             world.placeChild('detectorPhy', det, scorerGroup=100)
             self.setWorld(world)
-            MySim.cobj = cobj
 
     sim = MySim(seed=4096)
     sim.makeWorld()
     sim.simulate(GUN_CFG, NUM)
 
-    cobj = MySim.cobj
-    n_total = int(tap_count(cobj))
-    assert n_total > 0, 'no particle reached the detector'
-    if mode == 'callback':
+    if mode == 'helper':
+        n_total = tap_helper.count()
+        assert n_total > 0, 'no particle reached the detector'
+        tap_helper.flush()
+        records = (np.concatenate(batches) if batches
+                   else np.empty(0, TAP_DTYPE))
+        np.savez(outdir + '/tap_out.npz', records=records, n_total=n_total,
+                 n_batches=len(batches))
+        tap_helper.close()
+        assert tap_helper._ctypes_cb is None, 'close() must detach the callback'
+        tap_helper.close()  # idempotent
+    elif mode == 'callback':
+        cobj = MySim.cobj
+        n_total = int(tap_count(cobj))
+        assert n_total > 0, 'no particle reached the detector'
         tap_flush(cobj)
         records = (np.concatenate(batches) if batches
                    else np.empty(0, TAP_DTYPE))
         np.savez(outdir + '/tap_out.npz', records=records, n_total=n_total,
                  n_batches=len(batches))
     else:
+        cobj = MySim.cobj
+        n_total = int(tap_count(cobj))
+        assert n_total > 0, 'no particle reached the detector'
         buf = np.empty(n_total, dtype=TAP_DTYPE)
         got = int(tap_drain(cobj, buf.ctypes.data, n_total))
         assert got == n_total, 'drain returned fewer records than counted'
@@ -191,13 +209,17 @@ def _assert_bitwise_equal(tap, mcpl):
     np.testing.assert_array_equal(tap['time'], mcpl['time'].astype(np.float32))
     np.testing.assert_array_equal(tap['weight'],
                                   mcpl['weight'].astype(np.float32))
-    np.testing.assert_array_equal(tap['position'],
-                                  mcpl['position'].astype(np.float32))
-    np.testing.assert_array_equal(tap['direction'],
-                                  mcpl['direction'].astype(np.float32))
+    np.testing.assert_array_equal(
+        np.column_stack([tap['pos_x'], tap['pos_y'], tap['pos_z']]),
+        mcpl['position'].astype(np.float32))
+    np.testing.assert_array_equal(
+        np.column_stack([tap['dir_x'], tap['dir_y'], tap['dir_z']]),
+        mcpl['direction'].astype(np.float32))
     # polarisation overload: survival probability / scatter count / energy loss
-    np.testing.assert_array_equal(tap['polarisation'],
-                                  mcpl['polarisation'].astype(np.float32))
+    np.testing.assert_array_equal(
+        np.column_stack([tap['survive_p'], tap['scatter_num'],
+                         tap['energy_loss']]),
+        mcpl['polarisation'].astype(np.float32))
     np.testing.assert_array_equal(tap['pdgcode'], mcpl['pdgcode'])
     np.testing.assert_array_equal(tap['userflags'], mcpl['userflags'])
 
@@ -225,5 +247,21 @@ def test_particle_tap_callback_batches(tmp_path):
         'batch count must be ceil(N / batch_size) after flush'
 
     mcpl = _read_mcpl(_find_mcpl(tmp_path, 'parity_cb'))
+    assert len(mcpl['ekin']) == n_total
+    _assert_bitwise_equal(records, mcpl)
+
+
+@pytest.mark.slow  # subprocess interpreter start + 1e4-particle simulation
+def test_particle_tap_helper_wrapper(tmp_path):
+    batch = 500
+    out = _run_tap_sim(tmp_path, mode='helper', batch=batch, suffix='_h')
+    records, n_total = out['records'], int(out['n_total'])
+    n_batches = int(out['n_batches'])
+    assert records.dtype == PARTICLE_TAP_DTYPE, \
+        'wrapper must hand out the authoritative dtype'
+    assert len(records) == n_total, 'wrapper callback lost records'
+    assert n_batches == math.ceil(n_total / batch)
+
+    mcpl = _read_mcpl(_find_mcpl(tmp_path, 'parity_h'))
     assert len(mcpl['ekin']) == n_total
     _assert_bitwise_equal(records, mcpl)
